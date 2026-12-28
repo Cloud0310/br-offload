@@ -83,10 +83,13 @@ struct br_flow {
 	struct flow_block_cb *cb;
 	struct rcu_head rcu;
 };
-/* Lossy fixed-size admission filter and reject backoff; never holds pointers. */
+/* Fixed-size admission filter and reject backoff, serialized by admit_lock. */
 struct admit_slot {
 	u32 hash;
 	u8 hits;
+	u16 out_vid;
+	int in_ifindex, out_ifindex;
+	struct flow_dissector_key_eth_addrs eth;
 	unsigned long backoff;
 };
 struct admit_req {
@@ -95,12 +98,13 @@ struct admit_req {
 };
 
 /*
- * Lock order: RTNL -> state_mutex -> driver locks -> ring_lock.
+ * Lock order: RTNL -> state_mutex -> driver locks -> admit_lock.
  * Only state_mutex owners mutate ports, flows and installed.
- * observe() and fdb_notify() are pure RCU readers on flows and installed.
+ * observe() and fdb_notify() are pure RCU readers on flows and installed;
+ * admit_lock serializes only the cold miss path (sketch + admit_ring).
  */
 static DEFINE_MUTEX(state_mutex);
-static DEFINE_SPINLOCK(ring_lock);
+static DEFINE_SPINLOCK(admit_lock);
 static DEFINE_HASHTABLE(ports, 4);
 static DEFINE_HASHTABLE(flows, 7);
 static LIST_HEAD(installed);
@@ -320,6 +324,24 @@ static __always_inline struct br_flow *flow_lookup(u32 hash, const struct tuple 
 	return NULL;
 }
 
+static inline bool same_l2_path(int in_a, int out_a, u16 vid_a,
+				const struct flow_dissector_key_eth_addrs *eth_a,
+				int in_b, int out_b, u16 vid_b, const struct ethhdr *eth_b)
+{
+	return in_a == in_b && out_a == out_b && vid_a == vid_b &&
+	       ether_addr_equal_unaligned(eth_a->dst, eth_b->h_dest) &&
+	       ether_addr_equal_unaligned(eth_a->src, eth_b->h_source);
+}
+
+static void slot_backoff(u32 hash, unsigned long until)
+{
+	struct admit_slot *slot = &sketch[hash & SKETCH_MASK];
+
+	slot->hash = hash;
+	slot->hits = 0;
+	slot->backoff = until;
+}
+
 static noinline void observe_eligible(struct sk_buff *skb, struct net_device *out_dev,
 				      struct br_offload_port *in, u8 in_flags)
 {
@@ -331,7 +353,7 @@ static noinline void observe_eligible(struct sk_buff *skb, struct net_device *ou
 	struct br_flow *f;
 	struct tuple t;
 	unsigned long now;
-	u8 out_flags, hits;
+	u8 out_flags;
 	u32 hash, gen;
 	u16 out_vid;
 	bool teardown, is_v4;
@@ -365,14 +387,22 @@ static noinline void observe_eligible(struct sk_buff *skb, struct net_device *ou
 		hash = jhash2((const u32 *)&t, sizeof(t) / sizeof(u32), 0);
 	if (unlikely(!hash))
 		hash = 1; /* 0 denotes an unused sketch slot */
+	eth = eth_hdr(skb);
 
 	f = is_v4 ? flow_lookup(hash, &t, true) : flow_lookup(hash, &t, false);
 	if (f) {
-		if (teardown) {
-			eth = eth_hdr(skb);
+		bool conflict = !same_l2_path(f->path.meta.ingress_ifindex, f->path.out_ifindex,
+					      f->path.out_vid, &f->path.eth,
+					      in->ifindex, out->ifindex, out_vid, eth);
+
+		if (teardown || unlikely(conflict)) {
 			if (is_valid_ether_addr(eth->h_source) &&
 			    is_valid_ether_addr(eth->h_dest) && !READ_ONCE(f->revoked)) {
 				WRITE_ONCE(f->revoked, true);
+				if (conflict && !teardown) {
+					guard(spinlock_bh)(&admit_lock);
+					slot_backoff(hash, jiffies + REJECT_TIMEOUT);
+				}
 				queue_work(wq, &gc_work);
 			}
 		} else {
@@ -385,35 +415,50 @@ static noinline void observe_eligible(struct sk_buff *skb, struct net_device *ou
 	if (teardown || READ_ONCE(nr_flows) >= max_flows)
 		return;
 
-	slot = &sketch[hash & SKETCH_MASK];
-	now = jiffies;
-	if (READ_ONCE(slot->hash) == hash) {
-		if (time_before(now, READ_ONCE(slot->backoff)))
-			return;
-		hits = READ_ONCE(slot->hits) + 1;
-	} else {
-		WRITE_ONCE(slot->hash, hash);
-		WRITE_ONCE(slot->backoff, now);
-		hits = 1;
-	}
-	if (hits < READ_ONCE(hit_thresh)) {
-		WRITE_ONCE(slot->hits, hits);
-		return;
-	}
-	WRITE_ONCE(slot->hits, 0);
-	WRITE_ONCE(slot->backoff, now + ADMIT_THROTTLE);
-
-	eth = eth_hdr(skb);
-	if (!is_valid_ether_addr(eth->h_source) || !is_valid_ether_addr(eth->h_dest))
-		return;
 	gen = READ_ONCE(config_gen);
+	now = jiffies;
+	guard(spinlock_bh)(&admit_lock);
+	slot = &sketch[hash & SKETCH_MASK];
+	if (slot->hash == hash) {
+		if (time_before(now, slot->backoff))
+			return;
+		if (slot->hits) {
+			if (unlikely(!same_l2_path(slot->in_ifindex, slot->out_ifindex,
+						   slot->out_vid, &slot->eth,
+						   in->ifindex, out->ifindex, out_vid, eth))) {
+				/* Same 5-tuple on two L2 paths: stay on software bridge. */
+				slot_backoff(hash, now + REJECT_TIMEOUT);
+				return;
+			}
+			slot->hits++;
+		} else {
+			slot->in_ifindex = in->ifindex;
+			slot->out_ifindex = out->ifindex;
+			slot->out_vid = out_vid;
+			memcpy(&slot->eth, eth, sizeof(slot->eth));
+			slot->hits = 1;
+		}
+	} else {
+		slot->hash = hash;
+		slot->in_ifindex = in->ifindex;
+		slot->out_ifindex = out->ifindex;
+		slot->out_vid = out_vid;
+		memcpy(&slot->eth, eth, sizeof(slot->eth));
+		slot->backoff = now;
+		slot->hits = 1;
+	}
+	if (slot->hits < READ_ONCE(hit_thresh))
+		return;
+	slot->hits = 0;
+	slot->backoff = now + ADMIT_THROTTLE;
+
+	if (ring_count >= ADMIT_RING_SIZE || stopping ||
+	    !is_valid_ether_addr(eth->h_source) || !is_valid_ether_addr(eth->h_dest))
+		return;
 	br = netdev_master_upper_dev_get_rcu(out_dev);
 	if (!br || br->ifindex != out->br_ifindex)
 		return;
 
-	guard(spinlock_bh)(&ring_lock);
-	if (ring_count >= ADMIT_RING_SIZE || stopping)
-		return;
 	req = &admit_ring[ring_tail];
 	memset(&req->path, 0, sizeof(req->path));
 	if (is_v4) {
@@ -672,7 +717,7 @@ static void admit_fn(struct work_struct *work)
 	for (i = 0; i < ADMIT_RING_SIZE; i++) {
 		bool have = false;
 
-		scoped_guard(spinlock_bh, &ring_lock) {
+		scoped_guard(spinlock_bh, &admit_lock) {
 			if (ring_count) {
 				req = admit_ring[ring_head];
 				ring_head = (ring_head + 1) % ADMIT_RING_SIZE;
@@ -686,11 +731,9 @@ static void admit_fn(struct work_struct *work)
 		if (req.gen != gen)
 			continue;
 		if (admit_one(&req)) {
-			struct admit_slot *slot = &sketch[req.hash & SKETCH_MASK];
-
 			rejected++;
-			WRITE_ONCE(slot->hash, req.hash);
-			WRITE_ONCE(slot->backoff, jiffies + REJECT_TIMEOUT);
+			scoped_guard(spinlock_bh, &admit_lock)
+				slot_backoff(req.hash, jiffies + REJECT_TIMEOUT);
 		}
 	}
 	WRITE_ONCE(admitting, false);
@@ -931,7 +974,7 @@ static void __exit br_offload_exit(void)
 	unregister_switchdev_notifier(&fdb_nb);
 	unregister_switchdev_blocking_notifier(&vlan_nb);
 	unregister_netdevice_notifier(&netdev_nb);
-	scoped_guard(spinlock_bh, &ring_lock)
+	scoped_guard(spinlock_bh, &admit_lock)
 		stopping = true;
 	cancel_delayed_work_sync(&gc_dwork);
 	flush_workqueue(wq);

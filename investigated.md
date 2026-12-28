@@ -146,7 +146,8 @@
 
 - **核心取舍**：面向家庭路由稀疏负载（§3.3 峰值仅 3 条活跃流），流表仅存储真正已安装到硬件的 `installed` 流（128 桶 RCU 哈希表 + RCU 链表），由 `state_mutex` 单写者维护、发布后不可变；不维护流表写锁、多状态机、`GFP_ATOMIC` 流分配或反向索引，改用 256 槽静态有损准入/退避表（`SKETCH_SIZE=256`，`ADMIT_THROTTLE=HZ/4`，`REJECT_TIMEOUT=15*HZ`）+ 32 槽 `admit_ring` + `config_gen` 代际失效，并以 `sw_last_seen` / `hw_last_seen` 双时间戳消除热路径与硬件统计写冲突。
 - **并发与读侧保障**：`nf_hook()` 与 `atomic_notifier_call_chain()`（`kernel/notifier.c:230`）均在 RCU 读临界区内调用 `observe()` 与 `fdb_notify()`；两函数对流表均 0 写锁。准入窗口内通过 `admitting` + `fdb_gen`（配 `smp_mb()`）覆盖并发 FDB 迁移，RTNL 侧复核 `br_vlan_get_info()` 确保出口标签与已提交配置一致。硬件撤销仍同步执行，仅内存通过 `kfree_rcu()` 延后释放。
-- **编译与布局核实（MT7622 6.12.112 & 6.12.122）**：`br_offload.o` 的 `.text = 11,327B`、`.bss = 8,184B`；`struct br_flow` 为 **168 字节**（`node..v4addrs` 位于前 44 字节单 64B 缓存行，L2 字段 + `list` 位于第二缓存行）；`struct br_offload_port` 为 **104 字节**（热字段 0–59B 落单 64B 缓存行）。`observe()` 在不支持入端口上为 25 指令零栈帧/零金丝雀叶函数；`observe_eligible()` 在已安装命中路径零锁、零 `memset`、零查表 `memcmp`、零 `br_vlan_enabled()`；`fdb_notify()` 零自旋锁、零分配。
+- **同五元组精确二层路径冲突检测（单臂/跨 VLAN 回流防环路）**：`struct admit_slot`（40B，由 `admit_lock` 保护，与 `admit_ring` 共锁）直接保存完整二层路径（`in_ifindex`、`out_ifindex`、`out_vid` 与源/目的 MAC），通过 `same_l2_path()` 精确比对（无哈希碰撞、无位拼装）。准入计数期（`hits > 0`）撞见不同路径直接退避；已安装流撞见不同路径则无锁置位 `revoked` 撤流并退避（正常 MAC 迁移后 `hits == 0` 不误触发 15s 退避）。已安装流命中与 `fdb_notify()` 仍全程无锁 RCU。
+- **编译与布局核实（MT7622 6.12.112 & 6.12.122）**：`br_offload.o` 的 `.text = 12,031B`、`.bss = 14,328B`；`struct br_flow` 为 **168 字节**（`node..v4addrs` 位于前 44 字节单 64B 缓存行，L2 字段 + `list` 位于第二缓存行）；`struct br_offload_port` 为 **104 字节**（热字段 0–59B 落单 64B 缓存行）。`observe()` 在不支持入端口上为 25 指令零栈帧/零金丝雀叶函数；`observe_eligible()` 在已安装命中路径零锁、零 `memset`、零查表 `memcmp`、零 `br_vlan_enabled()`；`fdb_notify()` 零自旋锁、零分配。
 
 ---
 

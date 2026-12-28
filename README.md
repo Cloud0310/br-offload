@@ -70,4 +70,4 @@ cat /sys/kernel/debug/ppe0/bind
 
 在 MTK 上确认目标五元组为 `BND`，出口、VLAN 和 WDMA 信息正确，软件接口计数不再随业务量快速增长。接收端同时检查吞吐、丢包和 TTL；仅有 `in_hw` 不算通过。
 
-模块不另建 FDB，也不提供软件快路径。AX6S 的 WED v1 只能加速 LAN → WLAN，反向仍走 Bridge。MTK PPE 五元组匹配不隔离入口端口、MAC 或 VID，不适用于跨 VLAN 同五元组回流；Airoha 原版驱动的 IPv6 五元组以太网出口会将源 MAC 写为路由器接口 MAC（不保留桥接原源 MAC）。详见 [investigated.md](investigated.md)。
+模块不另建 FDB，也不提供软件快路径。AX6S 的 WED v1 只能加速 LAN → WLAN，反向仍走 Bridge。MTK/Airoha PPE 硬件五元组表不隔离入口端口、MAC 或 VID；遇到跨 VLAN/单臂路由同五元组回流时，模块通过精确比对二层路径（入/出端口、`out_vid` 与源/目的 MAC）自动检测冲突并撤销退回原生网桥，无法对该类冲突流同时硬件加速两跳；Airoha 原版驱动的 IPv6 五元组以太网出口会将源 MAC 写为路由器接口 MAC（不保留桥接原源 MAC）。详见 [investigated.md](investigated.md)。
