@@ -1,0 +1,36 @@
+Subject: [PATCH] net: ethernet: mtk_eth_soc: clear stale hash when retiring expired PPE flow stats
+
+OpenWrt's 736-03/736-04 patches refactored mtk_flow_entry_update() to
+accumulate cached slot counters into entry->prev_packets/prev_bytes when
+a hardware entry ages out (STATE != BIND) or no longer matches, without
+resetting entry->hash to 0xffff.
+
+For L4 entries, mtk_foe_entry_get_stats() does not clear entry->hash
+either. Because acct_table[hash] is only cleared when a new flow binds
+to the same slot, every subsequent FLOW_CLS_STATS poll re-enters the
+expired branch and adds the stale slot counters to entry->prev_packets
+and entry->packets again (or steals counters from a new flow reusing the
+slot), reporting phantom packet/byte deltas indefinitely and leaving a
+stale entry->hash for FLOW_CLS_DESTROY.
+
+Reset entry->hash to 0xffff after capturing the slot counters once. For
+L2 subflows, __mtk_foe_entry_clear(..., false) already skips hardware
+invalidation and only unlinks/frees the subflow, so this is idempotent.
+
+Applies on top of OpenWrt pending-6.12/pending-6.18 patch
+736-04-net-ethernet-mediatek-fix-ppe-flow-accounting-for-L2.patch.
+---
+ drivers/net/ethernet/mediatek/mtk_ppe.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/drivers/net/ethernet/mediatek/mtk_ppe.c b/drivers/net/ethernet/mediatek/mtk_ppe.c
+--- a/drivers/net/ethernet/mediatek/mtk_ppe.c
++++ b/drivers/net/ethernet/mediatek/mtk_ppe.c
+@@ -586,6 +586,7 @@ mtk_flow_entry_update(struct mtk_ppe *ppe, struct mtk_flow_entry *entry,
+ 			entry->prev_packets += acct->packets;
+ 			entry->prev_bytes += acct->bytes;
+ 		}
++		entry->hash = 0xffff;
+ 
+ 		goto out;
+ 	}

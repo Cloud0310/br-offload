@@ -1,0 +1,30 @@
+Subject: [PATCH net] net: airoha: preserve TTL on L2 bridged flows
+
+airoha_ppe_foe_entry_prepare() enables AIROHA_FOE_IB1_BIND_TTL for all
+FOE entries, including L2 bridge templates (PPE_PKT_TYPE_BRIDGE).
+airoha_ppe_foe_commit_subflow_entry() copies e->data.ib1 outside
+PACKET_TYPE and UDP into every dynamically bound hardware subflow, so
+bridged IPv4/IPv6 frames lose a TTL/Hop Limit hop once offloaded to the
+PPE.
+
+Set AIROHA_FOE_IB1_BIND_TTL only for non-bridge entries so L2 bridged
+subflows preserve IPv4 TTL and IPv6 Hop Limit while routed flows remain
+unchanged.
+
+Fixes: cd53f622611f ("net: airoha: Add L2 hw acceleration support")
+---
+ drivers/net/ethernet/airoha/airoha_ppe.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/net/ethernet/airoha/airoha_ppe.c b/drivers/net/ethernet/airoha/airoha_ppe.c
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -358,7 +358,7 @@ static int airoha_ppe_foe_entry_prepare(struct airoha_eth *eth,
+ 	      FIELD_PREP(AIROHA_FOE_IB1_BIND_VLAN_LAYER, data->vlan.num) |
+ 	      FIELD_PREP(AIROHA_FOE_IB1_BIND_VPM, data->vlan.num) |
+ 	      FIELD_PREP(AIROHA_FOE_IB1_BIND_PPPOE, data->pppoe.num) |
+-	      AIROHA_FOE_IB1_BIND_TTL;
++	      FIELD_PREP(AIROHA_FOE_IB1_BIND_TTL, type != PPE_PKT_TYPE_BRIDGE);
+ 	hwe->ib1 = val;
+ 
+ 	val = FIELD_PREP(AIROHA_FOE_IB2_PORT_AG, 0x1f);

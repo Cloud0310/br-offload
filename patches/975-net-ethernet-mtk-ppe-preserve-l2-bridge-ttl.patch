@@ -1,0 +1,26 @@
+Subject: [PATCH net] net: ethernet: mtk_eth_soc: preserve TTL on bridged flows
+
+mtk_foe_entry_prepare() enables TTL decrement for all entries.
+mtk_foe_entry_commit_subflow() copies this bit from the L2 template,
+so a bridged packet loses a hop once the PPE starts forwarding it.
+
+Clear the decrement bit on the bridge template. This preserves IPv4
+TTL and IPv6 Hop Limit without changing routed flows.
+
+Fixes: 33fc42de3327 ("net: ethernet: mtk_eth_soc: support creating mac address based offload entries")
+---
+ drivers/net/ethernet/mediatek/mtk_ppe.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/drivers/net/ethernet/mediatek/mtk_ppe.c b/drivers/net/ethernet/mediatek/mtk_ppe.c
+--- a/drivers/net/ethernet/mediatek/mtk_ppe.c
++++ b/drivers/net/ethernet/mediatek/mtk_ppe.c
+@@ -251,6 +251,8 @@ int mtk_foe_entry_prepare(struct mtk_eth *eth, struct mtk_foe_entry *entry,
+ 		entry->ipv6.ports = ports_pad;
+ 
+ 	if (type == MTK_PPE_PKT_TYPE_BRIDGE) {
++		entry->ib1 &= ~(mtk_is_netsys_v2_or_greater(eth) ?
++				MTK_FOE_IB1_BIND_TTL_V2 : MTK_FOE_IB1_BIND_TTL);
+ 		ether_addr_copy(entry->bridge.src_mac, src_mac);
+ 		ether_addr_copy(entry->bridge.dest_mac, dest_mac);
+ 		entry->bridge.ib2 = val;
